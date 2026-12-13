@@ -99,5 +99,15 @@ class SplitTest(unittest.TestCase):
         self.assertEqual({e["parent_session"] for e in eps}, {"s"})
 
 
+class QualityTest(unittest.TestCase):
+    def test_cognitive_matches_sonar_rules(self):
+        code = "function f(a){\n  if (a) {\n    for (x of y) {\n      if (z && w) {}\n    }\n  }\n  const o = { a: { b: c ? 1 : d?.e ?? 2 } }\n}\n"
+        self.assertEqual(aiwq.cognitive(code, "ts"), 8)
+
+    def test_minified_bundles_are_skipped(self):
+        self.assertTrue(aiwq.is_generated("public/app.js", "var a=1;" * 200))
+        self.assertFalse(aiwq.is_generated("src/app.ts", "const a = 1\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

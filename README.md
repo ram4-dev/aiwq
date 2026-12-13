@@ -20,7 +20,7 @@ Los datos no salen de tu máquina. El reporte no incluye el texto de los prompts
 | Resource Efficiency | ✅ fase 1 | `~/.claude/projects/**/*.jsonl` |
 | Autonomy | ✅ fase 2 | JSONL |
 | Time to Production | ✅ fase 2 (hasta el merge) | JSONL + `gh` |
-| Code Quality (delta del episodio) | fase 3 | Git |
+| Code Quality (delta del episodio) | ✅ fase 3 (`--quality`) | Git + `gh` |
 
 Un **episodio** es, por defecto, una sesión de Claude Code (`sessionId`). El costo de los subagentes (`<sesión>/subagents/`) se suma a la sesión que los lanzó.
 
@@ -55,6 +55,18 @@ Una intervención es cualquier acción humana después del prompt inicial: mensa
 - Commit o PR → merge: PRs creados o vinculados en la sesión (`gh pr create`, `*pull_request_create`, `*link_pull_request`) y su `mergedAt` según `gh`.
 - Tiempo del agente (turnos) frente al tiempo de reloj, y latencia humana entre turnos. Se reportan mediana, p75 y p90.
 - Termina en el merge: todavía no hay datos de deploy. Si el commit se rebasea antes del PR, el tramo de revisión incluye esa espera.
+
+## Code Quality (`--quality`)
+
+Mide **lo que cambió cada episodio**, no la calidad del repo entero. Analiza cada commit del episodio contra su padre:
+
+- **Qué commits:** los SHAs que muestran `git commit` y `git push` en la salida de los comandos, más los commits de los PRs del episodio según `gh`. Cada commit se busca primero en el repo local de la sesión (solo lectura). Si no está, por ejemplo porque el worktree se borró, se busca en un mirror que se clona en `~/.aiwq/repos`. Los commits que nunca se pushearon y ya no existen localmente no se pueden ver.
+- **Δ complejidad cognitiva** cada 100 LOC cambiadas, en código de producción: archivo después menos archivo antes. Es una aproximación a la Cognitive Complexity de Sonar: +1 por rama más el anidamiento en estructuras de control, y +1 por cada `&&`/`||`. Validación del 2026-12-13: en 58 archivos de twitch-predict dio correlación 0,96 con `cognitive-complexity-ts`, con la misma escala. No se calcula cuando el episodio cambió menos de 20 LOC.
+- **Duplicación:** qué parte de las ventanas de 5 líneas agregadas (sin espacios, ignorando imports y líneas cortas) ya existe en otro lugar del árbol. Detecta copias textuales, no clones con identificadores renombrados.
+- **Tests:** si el episodio tocó archivos de test y qué parte de las LOC agregadas son de test.
+- **Seguridad:** reglas por CWE sobre las líneas agregadas en producción (secretos, `eval`, inyección de comandos, XSS, SQL armado con strings, TLS desactivado), cada 100 LOC.
+- Lenguajes: TS/JS, Python, Go, Rust, Java, Kotlin, Swift, C/C++, Ruby, PHP, C#. Se saltean los archivos generados o minificados (`dist/`, `build/`, `chunks/`, `.min.`, lockfiles, líneas de más de 1000 caracteres).
+- Todavía no corre los tests ni calcula mutation score, y no evalúa arquitectura.
 
 ## Antes de usarlo
 

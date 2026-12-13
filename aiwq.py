@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 LITELLM_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 AIWQ_HOME = os.path.expanduser(os.environ.get("AIWQ_HOME", "~/.aiwq"))
 PRICES_CACHE = os.path.join(AIWQ_HOME, "prices.json")
@@ -334,6 +334,270 @@ def text_of(content):
     return "\n".join(parts)
 
 
+COMMIT_BRACKET_RE = re.compile(r"\[[^\]\n]+? ([0-9a-f]{7,40})\]")
+ONELINE_RE = re.compile(r"^([0-9a-f]{7,12}) \S", re.M)
+PUSH_RE = re.compile(r"\b[0-9a-f]{7,40}\.\.\.?([0-9a-f]{7,40})\s+\S+\s+->\s+\S+")
+REMOTE_RE = re.compile(r"To (?:https://|git@)github\.com[/:]([\w.-]+/[\w.-]+?)(?:\.git)?\s")
+CD_RE = re.compile(r"(?:^|&&|;|\n)\s*cd\s+(\"[^\"]+\"|'[^']+'|[^\s&;|]+)")
+
+
+def result_text(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in content or [] if isinstance(b, dict))
+
+
+def git_refs(command, content, cwd):
+    """SHAs y remoto que deja un `git commit` o `git push` en la salida del comando."""
+    text = result_text(content)
+    shas = COMMIT_BRACKET_RE.findall(text) + PUSH_RE.findall(text)
+    if "git commit" in command:
+        first = ONELINE_RE.search(text)
+        if first:
+            shas.append(first.group(1))
+    remote = REMOTE_RE.search(text)
+    cds = [c.strip("\"'") for c in CD_RE.findall(command)]
+    return {"shas": list(dict.fromkeys(shas)), "repo": remote.group(1) if remote else None,
+            "path": os.path.expanduser(cds[-1]) if cds and cds[-1].startswith(("/", "~")) else cwd}
+
+
+CODE_EXT = {"ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs", "java", "kt", "swift", "c", "h", "cc", "cpp", "rb", "php", "cs", "vue", "svelte"}
+CLIKE_EXT = CODE_EXT - {"py", "rb"}
+TEST_PATH_RE = re.compile(r"(^|/)(tests?|__tests__|spec|e2e)/|\.(test|spec|e2e)\.\w+$|_test\.(go|py)$|(^|/)test_\w+\.py$")
+BRANCH_RE = re.compile(r"\b(if|for|while|catch|switch|case|elif|except)\b|(?<!\?)\?(?![.?:=)])|&&|\|\|")
+STRIP_RE = re.compile(r"//.*$|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`")
+SECURITY_RULES = [
+    ("CWE-798 secreto hardcodeado", re.compile(r"(sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+                                                r"(password|passwd|secret|api_?key|token)\s*[:=]\s*['\"][^'\"\s$]{12,}['\"])", re.I)),
+    ("CWE-95 eval", re.compile(r"\beval\s*\(|new\s+Function\s*\(")),
+    ("CWE-78 inyección de comandos", re.compile(r"shell\s*=\s*True|os\.system\s*\(|\bexecSync?\s*\(\s*`[^`]*\$\{|child_process.*\$\{")),
+    ("CWE-79 XSS", re.compile(r"\.innerHTML\s*=|dangerouslySetInnerHTML|document\.write\s*\(")),
+    ("CWE-89 SQL armado con strings", re.compile(r"(?i)(select|insert|update|delete)\s[^;]{0,80}(\$\{|\"\s*\+|'\s*\+|f\"|%s\"\s*%)")),
+    ("CWE-295 TLS desactivado", re.compile(r"rejectUnauthorized\s*:\s*false|verify\s*=\s*False|NODE_TLS_REJECT_UNAUTHORIZED")),
+]
+
+
+def ext_of(path):
+    return path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+
+
+CONTROL_RE = re.compile(r"\b(if|else|for|while|do|switch|catch|try)\b")
+GENERATED_PATH_RE = re.compile(r"(^|/)(dist|build|out|vendor|node_modules|chunks|\.next|coverage)/|\.min\.\w+$|\.map$|(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$")
+
+
+def is_generated(path, text):
+    """Bundles y archivos minificados que el agente commitea como artefacto, no como código escrito."""
+    if GENERATED_PATH_RE.search(path):
+        return True
+    lines = text.splitlines()
+    return bool(lines) and (max(len(l) for l in lines) > 1000 or sum(len(l) for l in lines) / len(lines) > 200)
+
+
+def cognitive(text, ext):
+    """Aproximación a la Cognitive Complexity: +1 por rama, más el anidamiento en estructuras de control."""
+    total = 0
+    stack = []
+    for raw in text.splitlines():
+        line = STRIP_RE.sub("", raw)
+        if ext in CLIKE_EXT:
+            nest = stack.count(True)
+            control = bool(CONTROL_RE.search(line))
+            for ch in line:
+                if ch == "{":
+                    stack.append(control)
+                    control = False
+                elif ch == "}" and stack:
+                    stack.pop()
+        else:
+            indent = len(raw) - len(raw.lstrip(" \t"))
+            nest = max(0, indent // 4 - 1)
+        for m in BRANCH_RE.finditer(line):
+            tok = m.group(0)
+            total += 1 if tok in ("&&", "||", "case") else 1 + nest
+    return total
+
+
+def norm_lines(text):
+    out = []
+    for raw in text.splitlines():
+        s = re.sub(r"\s+", "", raw)
+        out.append(s if len(s) >= 10 and not s.startswith(("import", "from", "//", "#", "*", "/*")) else "")
+    return out
+
+
+class Repos:
+    """Encuentra commits: primero en el repo local del episodio, si no en un mirror en ~/.aiwq/repos."""
+
+    def __init__(self):
+        self.root = os.path.join(AIWQ_HOME, "repos")
+        self.mirrors = {}
+        self.window_cache = {}
+
+    def git(self, repo, *args, **kw):
+        return subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=kw.get("text", True), timeout=120)
+
+    def mirror(self, slug):
+        if slug in self.mirrors:
+            return self.mirrors[slug]
+        path = os.path.join(self.root, slug + ".git")
+        if not os.path.isdir(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            ok = subprocess.run(["gh", "repo", "clone", slug, path, "--", "--mirror", "--quiet"], capture_output=True, timeout=600).returncode == 0
+        else:
+            self.git(path, "fetch", "--quiet", "--prune", "origin")
+            ok = True
+        self.mirrors[slug] = path if ok and os.path.isdir(path) else None
+        return self.mirrors[slug]
+
+    def local_repo(self, path):
+        while path and path != "/" and not os.path.isdir(path):
+            path = os.path.dirname(path)
+        if not path or path == "/":
+            return None
+        top = self.git(path, "rev-parse", "--show-toplevel")
+        return top.stdout.strip() if top.returncode == 0 else None
+
+    def resolve(self, sha, candidates):
+        for repo in candidates:
+            if repo and self.git(repo, "cat-file", "-e", sha + "^{commit}").returncode == 0:
+                full = self.git(repo, "rev-parse", sha).stdout.strip()
+                return repo, full
+        return None, None
+
+    def blob(self, repo, rev, path):
+        out = self.git(repo, "show", "%s:%s" % (rev, path))
+        return out.stdout if out.returncode == 0 else ""
+
+    def corpus_windows(self, repo, rev, exts):
+        """Hashes de ventanas de 5 líneas de todos los archivos de código del árbol, para buscar duplicados."""
+        key = (repo, rev, tuple(sorted(exts)))
+        if key in self.window_cache:
+            return self.window_cache[key]
+        counts = Counter()
+        tree = self.git(repo, "ls-tree", "-r", "--format=%(objectname) %(objectsize) %(path)", rev).stdout.splitlines()
+        blobs = [l.split(" ", 2) for l in tree if l.count(" ") >= 2]
+        blobs = [(o, p) for o, size, p in blobs if ext_of(p) in exts and size.isdigit() and int(size) < 300_000 and "node_modules/" not in p][:4000]
+        if blobs:
+            proc = subprocess.run(["git", "-C", repo, "cat-file", "--batch"], input="\n".join(o for o, _ in blobs).encode(),
+                                  capture_output=True, timeout=300)
+            data = proc.stdout
+            pos = 0
+            while pos < len(data):
+                nl = data.index(b"\n", pos)
+                header = data[pos:nl].split()
+                size = int(header[2]) if len(header) == 3 else 0
+                body = data[nl + 1: nl + 1 + size].decode("utf-8", "replace")
+                pos = nl + 1 + size + 1
+                lines = [l for l in norm_lines(body) if l]
+                for i in range(len(lines) - 4):
+                    counts[hash(tuple(lines[i:i + 5]))] += 1
+        self.window_cache[key] = counts
+        return counts
+
+
+def commit_quality(repos, repo, sha):
+    parents = repos.git(repo, "rev-list", "--parents", "-n1", sha).stdout.split()
+    if len(parents) != 2:
+        return None
+    parent = parents[1]
+    numstat = repos.git(repo, "diff", "--numstat", "--no-renames", parent, sha).stdout.splitlines()
+    patch = repos.git(repo, "diff", "-U0", "--no-renames", parent, sha).stdout
+    added_by_file = defaultdict(list)
+    current = None
+    for line in patch.splitlines():
+        if line.startswith("+++ "):
+            current = line[6:] if line.startswith("+++ b/") else None
+        elif line.startswith("+") and not line.startswith("+++") and current:
+            added_by_file[current].append(line[1:])
+    q = Counter()
+    findings = Counter()
+    exts = set()
+    added_windows = []
+    for row in numstat:
+        parts = row.split("\t")
+        if len(parts) != 3 or parts[0] == "-":
+            continue
+        add, rem, path = int(parts[0]), int(parts[1]), parts[2]
+        ext = ext_of(path)
+        if ext not in CODE_EXT:
+            continue
+        after = repos.blob(repo, sha, path)
+        if is_generated(path, after):
+            q["generated_loc_skipped"] += add + rem
+            continue
+        exts.add(ext)
+        is_test = bool(TEST_PATH_RE.search(path))
+        q["test_loc_added" if is_test else "prod_loc_added"] += add
+        q["loc_added"] += add
+        q["loc_removed"] += rem
+        q["files"] += 1
+        q["test_files"] += is_test
+        if not is_test:
+            q["complexity_delta"] += cognitive(after, ext) - cognitive(repos.blob(repo, parent, path), ext)
+            for line in added_by_file.get(path, []):
+                for name, rule in SECURITY_RULES:
+                    if rule.search(line):
+                        findings[name] += 1
+        lines = [l for l in norm_lines("\n".join(added_by_file.get(path, []))) if l]
+        added_windows += [hash(tuple(lines[i:i + 5])) for i in range(len(lines) - 4)]
+        q["dup_candidate_lines"] += len(lines)
+    if added_windows:
+        corpus = repos.corpus_windows(repo, sha, exts)
+        own = Counter(added_windows)
+        q["dup_windows"] = sum(1 for w in added_windows if corpus[w] > own[w])
+        q["windows"] = len(added_windows)
+    return q, findings
+
+
+def episode_quality(repos, events, cwd, pr_infos):
+    commits = []
+    slugs = [m.group(1) for m in (re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/\d+", u) for u, _ in pr_infos) if m]
+    for _, ev, d in events:
+        if ev in ("commit", "gitref") and d.get("shas"):
+            local = repos.local_repo(d.get("path") or cwd)
+            cands = [local] + [repos.mirror(s) for s in ([d["repo"]] if d.get("repo") else []) + slugs]
+            for sha in d["shas"]:
+                repo, full = repos.resolve(sha, cands)
+                if repo:
+                    commits.append((repo, full))
+    for url, info in pr_infos:
+        m = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/\d+", url)
+        mirror = repos.mirror(m.group(1)) if m else None
+        for oid in (info or {}).get("commits", []):
+            repo, full = repos.resolve(oid, [mirror])
+            if repo:
+                commits.append((repo, full))
+    commits = list(dict.fromkeys(commits))
+    if not commits:
+        return None
+    total = Counter()
+    findings = Counter()
+    analyzed = 0
+    for repo, sha in commits:
+        r = commit_quality(repos, repo, sha)
+        if r is None:
+            continue
+        analyzed += 1
+        total.update(r[0])
+        findings.update(r[1])
+    if not analyzed or not total["loc_added"] + total["loc_removed"]:
+        return {"commits": analyzed, "loc_changed": 0, "generated_loc_skipped": total["generated_loc_skipped"]}
+    changed = total["loc_added"] + total["loc_removed"]
+    return {
+        "commits": analyzed,
+        "loc_changed": changed,
+        "complexity_delta": total["complexity_delta"],
+        "complexity_delta_per_100": round(100 * total["complexity_delta"] / changed, 1) if changed >= 20 else None,
+        "duplicated_share": round(total["dup_windows"] / total["windows"], 3) if total["windows"] else 0.0,
+        "test_loc_share": round(total["test_loc_added"] / total["loc_added"], 3) if total["loc_added"] else 0.0,
+        "touched_tests": total["test_files"] > 0,
+        "security_findings": sum(findings.values()),
+        "security_per_100": round(100 * sum(findings.values()) / total["prod_loc_added"], 2) if total["prod_loc_added"] else 0.0,
+        "generated_loc_skipped": total["generated_loc_skipped"],
+        "security_by_cwe": dict(findings),
+    }
+
+
 def user_events(rec, pending_tools, in_subagent_file):
     """Eventos humanos y de herramientas que trae una línea `user`."""
     content = (rec.get("message") or {}).get("content")
@@ -348,7 +612,9 @@ def user_events(rec, pending_tools, in_subagent_file):
         if not in_subagent_file and name == "AskUserQuestion" and not block.get("is_error"):
             events.append(("human", {"kind": "respuesta", "text": "[AskUserQuestion]"}))
         if "git commit" in command and not block.get("is_error"):
-            events.append(("commit", {}))
+            events.append(("commit", git_refs(command, block.get("content"), rec.get("cwd"))))
+        elif "git push" in command and not block.get("is_error"):
+            events.append(("gitref", git_refs(command, block.get("content"), rec.get("cwd"))))
         if name.endswith("pull_request_create") or name.endswith("link_pull_request") or "gh pr create" in command:
             for url in PR_URL_RE.findall(body):
                 events.append(("pr", {"url": url}))
@@ -668,13 +934,13 @@ class PullRequests:
                 self.cache = json.load(f)
         self.dirty = False
 
-    def get(self, url):
-        if url in self.cache:
+    def get(self, url, commits=False):
+        if url in self.cache and (not commits or "commits" in self.cache[url]):
             return self.cache[url]
         if not self.enabled:
-            return None
+            return self.cache.get(url)
         try:
-            out = subprocess.run(["gh", "pr", "view", url, "--json", "createdAt,mergedAt,closedAt,state"],
+            out = subprocess.run(["gh", "pr", "view", url, "--json", "createdAt,mergedAt,closedAt,state,commits"],
                                  capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -682,6 +948,7 @@ class PullRequests:
             info = {"state": "UNKNOWN"}
         else:
             info = json.loads(out.stdout)
+            info["commits"] = [c["oid"] for c in info.get("commits", [])]
         if info.get("state") in ("MERGED", "CLOSED", "UNKNOWN"):
             self.cache[url] = info
             self.dirty = True
@@ -698,7 +965,7 @@ def minutes(a, b):
     return round((b - a).total_seconds() / 60, 1) if a and b else None
 
 
-def finish(s, prs=None):
+def finish(s, prs=None, repos=None):
     t = s["tokens"]
     events = s["events"]
     prompt_side = t["input_tokens"] + t["cache_read_input_tokens"] + t["cache_creation_input_tokens"]
@@ -723,6 +990,7 @@ def finish(s, prs=None):
     by_type = Counter(iv["type"] for iv in ivs)
     by_phase = Counter(iv["phase"] for iv in ivs)
     n_turns = len(human) + by_type["respuesta"]
+    quality = episode_quality(repos, events, cwd, [(u, prs.get(u, commits=True) if prs else None) for u in pr_urls]) if repos else None
     return {
         "session_id": s["session_id"],
         "parent_session": s.get("parent_session", s["session_id"]),
@@ -762,6 +1030,7 @@ def finish(s, prs=None):
         "ttp_agent_minutes": minutes(start, delivered),
         "ttp_review_minutes": minutes(delivered, merged_at) if merged_at and delivered and merged_at > delivered else None,
         "ttp_merge_minutes": minutes(start, merged_at) if merged_at and merged_at > start else None,
+        "code_quality": quality,
     }
 
 
@@ -793,6 +1062,10 @@ def summarize(rows):
         by_type.update(r["interventions_by_type"])
         by_phase.update(r["interventions_by_phase"])
     merged = [r for r in rows if r["ttp_merge_minutes"] is not None]
+    cq = [r["code_quality"] for r in rows if r.get("code_quality") and r["code_quality"].get("loc_changed")]
+    cwe = Counter()
+    for c in cq:
+        cwe.update(c["security_by_cwe"])
     return {
         "episodes": len(rows),
         "resource_efficiency": {
@@ -821,6 +1094,17 @@ def summarize(rows):
             "merge_minutes": dist([r["ttp_merge_minutes"] for r in merged]),
             "agent_active_share": rnd(sum(r["agent_active_minutes"] for r in human) / max(1e-9, sum(r["wall_minutes"] or 0 for r in human)), 3),
             "human_latency_minutes": dist([r["human_latency_median_minutes"] for r in human]),
+        },
+        "code_quality": {
+            "episodes": len(cq),
+            "loc_changed": dist([c["loc_changed"] for c in cq]),
+            "complexity_delta_per_100": dist([c["complexity_delta_per_100"] for c in cq]),
+            "duplicated_share": dist([c["duplicated_share"] for c in cq]),
+            "touched_tests_share": round(sum(1 for c in cq if c["touched_tests"]) / len(cq), 3) if cq else None,
+            "test_loc_share": dist([c["test_loc_share"] for c in cq]),
+            "security_findings": sum(c["security_findings"] for c in cq),
+            "security_per_100": dist([c["security_per_100"] for c in cq]),
+            "security_by_cwe": dict(cwe.most_common()),
         },
     }
 
@@ -868,7 +1152,8 @@ def load_rows(args):
         decider.save()
         sessions = [e for p in parts for e in p]
     prs = PullRequests(not args.no_gh)
-    rows = [finish(s, prs) for s in sessions]
+    repos = Repos() if args.quality else None
+    rows = [finish(s, prs, repos) for s in sessions]
     prs.save()
     rows.sort(key=lambda r: r["start"])
     return rows, prices_source, prs.enabled
@@ -884,7 +1169,7 @@ def report(args):
         print()
         return
     if args.csv:
-        skip = ("models", "unpriced_models", "interventions_by_type", "interventions_by_phase", "pull_requests")
+        skip = ("models", "unpriced_models", "interventions_by_type", "interventions_by_phase", "pull_requests", "code_quality")
         fields = [k for k in rows[0] if k not in skip] if rows else []
         w = csv.DictWriter(sys.stdout, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
@@ -912,6 +1197,14 @@ def report(args):
     print("  Prompt → merge:            %s" % fmt_minutes(tt["merge_minutes"]))
     print("  Agente trabajando: %.0f%% del tiempo de reloj  ·  latencia humana por episodio: %s\n" % (
         (tt["agent_active_share"] or 0) * 100, fmt_minutes(tt["human_latency_minutes"])))
+    cq = s["code_quality"]
+    if args.quality:
+        print("CODE QUALITY  (delta de los commits de cada episodio; %d episodios con código)" % cq["episodes"])
+        print("  LOC cambiadas por episodio: %s" % fmt_dist(cq["loc_changed"]))
+        print("  Δ complejidad cognitiva cada 100 LOC: %s" % fmt_dist(cq["complexity_delta_per_100"]))
+        print("  Share de líneas agregadas que duplican código: %s" % fmt_dist(cq["duplicated_share"]))
+        print("  Episodios que tocan tests: %.0f%%  ·  share de LOC de test: %s" % ((cq["touched_tests_share"] or 0) * 100, fmt_dist(cq["test_loc_share"])))
+        print("  Hallazgos de seguridad: %d (%s)\n" % (cq["security_findings"], ", ".join("%s %d" % kv for kv in cq["security_by_cwe"].items()) or "ninguno"))
 
     by_project = defaultdict(list)
     for r in rows:
@@ -967,6 +1260,8 @@ def main(argv=None):
     rp.add_argument("--since", help="30d o AAAA-MM-DD")
     rp.add_argument("--project", help="filtra por texto en el cwd")
     rp.add_argument("--top", type=int, default=10)
+    rp.add_argument("--quality", action="store_true",
+                    help="Code Quality de los commits de cada episodio (lee repos locales o clona mirrors en ~/.aiwq/repos)")
     rp.add_argument("--split", choices=["session", "snap"], default="session",
                     help="episodio = sesión (por defecto) o sesión cortada por tarea nueva con SubQ Snap (envía mensajes a SubQ)")
     fmt = rp.add_mutually_exclusive_group()
