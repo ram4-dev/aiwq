@@ -39,5 +39,41 @@ class CostTest(unittest.TestCase):
         self.assertEqual(ep["project"], "app")
 
 
+def user(uuid, ts, content, **extra):
+    rec = {"type": "user", "uuid": uuid, "sessionId": "s", "timestamp": "2026-12-01T10:%s:00Z" % ts,
+           "message": {"content": content}}
+    rec.update(extra)
+    return json.dumps(rec)
+
+
+def assistant(uuid, ts, blocks):
+    return json.dumps({"type": "assistant", "uuid": uuid, "sessionId": "s", "timestamp": "2026-12-01T10:%s:00Z" % ts,
+                       "message": {"id": uuid, "content": blocks}})
+
+
+class AutonomyTest(unittest.TestCase):
+    def test_counts_only_human_interventions(self):
+        edit = {"type": "tool_use", "id": "t1", "name": "Edit", "input": {}}
+        lines = [
+            user("u1", "00", "arreglá el login"),
+            assistant("a1", "01", [edit]),
+            user("u2", "02", [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]),
+            user("u3", "03", "[T3 Code: the agent in T3 thread \"x\" sent this message, not the user.] hola"),
+            user("u4", "04", "<task-notification>done</task-notification>", origin={"kind": "task-notification"}),
+            user("u5", "05", "[Request interrupted by user for tool use]"),
+            user("u6", "06", "no, eso rompe el logout"),
+            assistant("a2", "07", [{"type": "text", "text": "¿Lo mergeo?"}]),
+            user("u7", "08", "dale"),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "p"))
+            with open(os.path.join(root, "p", "s.jsonl"), "w") as f:
+                f.write("\n".join(lines) + "\n")
+            [ep] = [aiwq.finish(e) for e in aiwq.scan(root, PRICES)]
+        self.assertEqual(ep["interventions_by_type"], {"interrupcion": 1, "correccion": 1, "seguí": 1})
+        self.assertEqual(ep["interventions_without_ack"], 2)
+        self.assertEqual(ep["mid_action_cuts"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
