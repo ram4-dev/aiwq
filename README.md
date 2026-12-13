@@ -32,10 +32,10 @@ Un **episodio** es una sesión de Claude Code (`sessionId`). El costo de los sub
 
 ## Autonomy
 
-Una intervención es cualquier acción humana después del prompt inicial: mensaje, interrupción, respuesta a `AskUserQuestion`, permiso aprobado o rechazado a mano, o `!comando`. No cuentan los tool results, `/compact` y su resumen, task-notifications, skills inyectadas ni los mensajes que T3 Code reenvía de otros agentes o tareas programadas ("not the user"). Una sesión que solo arranca una tarea programada no se considera conducida por un humano.
+Una intervención es cualquier acción humana después del prompt inicial: mensaje, interrupción, respuesta a `AskUserQuestion`, permiso aprobado o rechazado a mano, o `!comando`. No cuentan los tool results, `/compact` y su resumen, task-notifications, skills inyectadas, los mensajes que T3 Code inyecta (otros agentes, tareas programadas, t3-board, avisos de PR, "Continue where you left off", reinicios del servidor, vínculos de entornos) ni los reenvíos del mismo mensaje. Una sesión que arranca con uno de esos mensajes no se considera conducida por un humano.
 
 - Tipos: `correccion`, `instruccion`, `consulta`, `respuesta` (el agente había preguntado), `seguí` (ok, dale, sí), `interrupcion`, `permiso`, `comando`. Los tipos de mensaje salen de una heurística con regex, todavía no de un clasificador LLM.
-- Fase según las ediciones (`Edit`, `Write`, `MultiEdit`): `inicio`, `desarrollo`, `reapertura` (corrección entre ediciones), `cierre` y `sin_edicion`. Las ediciones hechas con Bash no se ven, así que esas sesiones quedan como `sin_edicion`.
+- Fase según las ediciones: `inicio`, `desarrollo`, `reapertura` (corrección entre ediciones), `cierre` y `sin_edicion`. Cuentan como edición `Edit`, `Write` y `MultiEdit`, y también los comandos Bash que escriben archivos del repo (`sed -i`, `cat > archivo`, `tee`, `apply_patch`, scripts que hacen `open(..., 'w')`). Las escrituras a temporales y scratchpads no cuentan.
 - También: racha autónoma más larga (tool calls entre intervenciones), posición normalizada 0–1, cortes en medio de una acción, tasa de interrupción por turno y modo de permisos dominante.
 - Validación: el 2026-12-13 se revisaron a mano 41 intervenciones en 7 sesiones. Se detectaron todas, el tipo coincidió en 34 (83%) y los dos falsos positivos que aparecieron (mensajes reenviados por T3 y handoff de contexto) ya están corregidos.
 

@@ -270,6 +270,16 @@ def message_cost(p, u):
 
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+BASH_EDIT_RE = re.compile(
+    r"(\bsed\s+-i|\bperl\s+-p?i|apply_patch|\bgit\s+apply\b|\btee\s+(-a\s+)?[^\s|&;>]+\.\w{1,6}|"
+    r"(?<![0-9&])>>?\s*(?!/dev/null|&)[^\s|&;]*[\w-]+\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|md|json|ya?ml|toml|css|scss|html|sh|sql|swift|kt|java|rb|env|mdc)\b|"
+    r"open\([^)]*['\"]w['\"]|writeFileSync|write_text\()")
+SCRATCH_RE = re.compile(r"scratchpad|/tmp/|\$TMPDIR|mktemp|/\.claude/")
+
+
+def is_bash_edit(command):
+    """Escrituras a archivos del repo hechas con Bash; descarta temporales y scratch."""
+    return bool(BASH_EDIT_RE.search(command)) and not SCRATCH_RE.search(command)
 PR_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 NOT_HUMAN_PREFIXES = ("<command-name>", "<command-message>", "<local-command", "<task-notification>", "<system-reminder>", "Caveat:")
 ACK_RE = re.compile(
@@ -280,7 +290,10 @@ CORRECTION_RE = re.compile(
     r"it'?s not|doesn'?t|didn'?t|revert|deshac|ten[eé]s que|\{?\"?error)|no (funciona|anda|se ve|carga|aparece|cambi)|"
     r"se ve mal|est[aá] roto|sigue (sin|con|fallando|igual|roto)|no es (as[ií]|eso)|te equivocaste|"
     r"revis\w* (por ?qu[eé]|que)|por ?qu[eé] (dice|pasa|falla|no)", re.I)
-AGENT_RELAY_RE = re.compile(r"^\[T3 Code: .{0,200}not the user", re.S)
+AGENT_RELAY_RE = re.compile(
+    r"^(\[T3 Code: [^\]]{0,300}not (from )?the user|Update on pull request #\d+ .{0,120}T3 Code is watching|"
+    r"Pull request #\d+ \(.{0,200}T3 Code stopped watching|The dev server failed to start with the following error|"
+    r"Continue (from )?where you left off|Note: the T3 server restarted|Delegated task node:|The user linked \S+ with|Linking \S+ failed:)", re.S)
 
 
 def parse_ts(s):
@@ -367,6 +380,19 @@ def user_events(rec, pending_tools, in_subagent_file):
     return events
 
 
+def drop_resends(events):
+    """Un mismo mensaje reenviado tras un error o un resume cuenta una vez."""
+    out = []
+    last_text = None
+    for e in events:
+        if e[1] == "human" and e[2].get("kind") == "mensaje":
+            if e[2]["text"] == last_text:
+                continue
+            last_text = e[2]["text"]
+        out.append(e)
+    return out
+
+
 def scan(root, prices, since=None):
     sessions = {}
     seen_requests = set()
@@ -410,7 +436,7 @@ def scan(root, prices, since=None):
                         name = block.get("name", "")
                         command = json.dumps(block.get("input")) if name == "Bash" else ""
                         pending_tools[block.get("id")] = (name, command)
-                        s["events"].append((ts, "tool", {"edit": name in EDIT_TOOLS, "sub": in_subagent_file}))
+                        s["events"].append((ts, "tool", {"edit": name in EDIT_TOOLS or (name == "Bash" and is_bash_edit(command)), "sub": in_subagent_file}))
                     elif block.get("type") == "text" and not in_subagent_file:
                         s["events"].append((ts, "agent_text", {"text": block.get("text", "")}))
                     if not in_subagent_file:
@@ -438,6 +464,7 @@ def scan(root, prices, since=None):
                     s["subagent_cost_usd"] += cost
     for s in sessions.values():
         s["events"].sort(key=lambda e: e[0])
+        s["events"] = drop_resends(s["events"])
     return [s for s in sessions.values() if s["events"] or s["requests"]]
 
 
