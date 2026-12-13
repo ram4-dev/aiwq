@@ -75,5 +75,29 @@ class AutonomyTest(unittest.TestCase):
         self.assertEqual(ep["mid_action_cuts"], 1)
 
 
+class SplitTest(unittest.TestCase):
+    def test_split_keeps_cost_and_cuts_on_new_task(self):
+        u = {"input_tokens": 1_000_000, "output_tokens": 0}
+        lines = [
+            user("u1", "00", "arreglá el login"),
+            line("a", "r1", "s", u).replace('"timestamp": "2026-12-01T10:00:00Z"', '"timestamp": "2026-12-01T10:01:00Z"'),
+            user("u2", "02", "ahora armemos el dashboard de métricas"),
+            line("b", "r2", "s", u).replace('"timestamp": "2026-12-01T10:00:00Z"', '"timestamp": "2026-12-01T10:03:00Z"'),
+            user("u3", "04", "dale"),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "p"))
+            with open(os.path.join(root, "p", "s.jsonl"), "w") as f:
+                f.write("\n".join(lines) + "\n")
+            [s] = aiwq.scan(root, PRICES)
+        asked = []
+        decider = lambda task, msgs, agent, text: asked.append(text) or "dashboard" in text
+        eps = [aiwq.finish(e) for e in aiwq.split_episodes(s, decider)]
+        self.assertEqual(asked, ["ahora armemos el dashboard de métricas"])
+        self.assertEqual([e["session_id"] for e in eps], ["s#1", "s#2"])
+        self.assertEqual([e["cost_usd"] for e in eps], [1.0, 1.0])
+        self.assertEqual({e["parent_session"] for e in eps}, {"s"})
+
+
 if __name__ == "__main__":
     unittest.main()

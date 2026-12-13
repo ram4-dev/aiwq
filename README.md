@@ -8,6 +8,7 @@ curl -sL https://raw.githubusercontent.com/ram4-dev/aiwq/main/aiwq.py | python3 
 python3 aiwq.py report --since 30d --project r4code
 python3 aiwq.py report --json > episodios.json
 python3 aiwq.py show <sesión>      # intervenciones de una sesión, para revisar a mano
+SUBQ_API_KEY=... python3 aiwq.py report --split snap   # episodios por tarea, no por sesión
 ```
 
 Los datos no salen de tu máquina. El reporte no incluye el texto de los prompts; `show` sí, porque sirve para revisar a mano. Para los merges consulta GitHub con `gh` (si está instalado; `--no-gh` lo desactiva) y guarda los PR cerrados en `~/.aiwq/prs.json`.
@@ -21,7 +22,16 @@ Los datos no salen de tu máquina. El reporte no incluye el texto de los prompts
 | Time to Production | ✅ fase 2 (hasta el merge) | JSONL + `gh` |
 | Code Quality (delta del episodio) | fase 3 | Git |
 
-Un **episodio** es una sesión de Claude Code (`sessionId`). El costo de los subagentes (`<sesión>/subagents/`) se suma a la sesión que los lanzó.
+Un **episodio** es, por defecto, una sesión de Claude Code (`sessionId`). El costo de los subagentes (`<sesión>/subagents/`) se suma a la sesión que los lanzó.
+
+## Episodios por tarea (`--split snap`)
+
+En el 19% de las sesiones el usuario encadena varias tareas, y esas sesiones concentran la mayor parte del costo. `--split snap` corta la sesión en cada mensaje humano que abre una tarea nueva. Para decidirlo usa [SubQ Snap](https://docs.subq.ai/endpoints/decisions-api/), un modelo System 1 que responde en una sola pasada una pregunta sí/no con su probabilidad (`POST /v1/systemone`, `subq-snap-1.3`). Le pasa la tarea actual, los mensajes previos de esa tarea, el último mensaje del agente y el mensaje nuevo, y corta cuando la probabilidad es al menos 0,5. Los "ok, seguí" no se consultan.
+
+- Envía el texto de esos mensajes a SubQ; tapa antes las keys con forma conocida (`sk-…`, `ghp_…`, `AKIA…`). Por eso es opcional.
+- Cachea cada decisión en `~/.aiwq/decisions.json`, así que una segunda corrida no vuelve a llamar.
+- Cada episodio se llama `<sesión>#n`. El costo y los tokens de cada request van al episodio en el que ocurrieron, así que el total no cambia.
+- Validación: el 2026-12-13 se compararon 343 mensajes etiquetados a mano por una sola persona. Dio precisión 58%, recall 78% y F1 0,67, contra F1 0,41 de la mejor regla sin modelo. El umbral y la consigna se ajustaron una vez sobre esas mismas etiquetas.
 
 ## Resource Efficiency
 

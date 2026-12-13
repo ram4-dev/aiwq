@@ -9,6 +9,7 @@ Uso:
 import argparse
 import csv
 import glob
+import hashlib
 import json
 import os
 import re
@@ -16,11 +17,14 @@ import shutil
 import statistics
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 LITELLM_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 AIWQ_HOME = os.path.expanduser(os.environ.get("AIWQ_HOME", "~/.aiwq"))
 PRICES_CACHE = os.path.join(AIWQ_HOME, "prices.json")
@@ -290,6 +294,7 @@ CORRECTION_RE = re.compile(
     r"it'?s not|doesn'?t|didn'?t|revert|deshac|ten[eé]s que|\{?\"?error)|no (funciona|anda|se ve|carga|aparece|cambi)|"
     r"se ve mal|est[aá] roto|sigue (sin|con|fallando|igual|roto)|no es (as[ií]|eso)|te equivocaste|"
     r"revis\w* (por ?qu[eé]|que)|por ?qu[eé] (dice|pasa|falla|no)", re.I)
+SECRET_RE = re.compile(r"\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})")
 AGENT_RELAY_RE = re.compile(
     r"^(\[T3 Code: [^\]]{0,300}not (from )?the user|Update on pull request #\d+ .{0,120}T3 Code is watching|"
     r"Pull request #\d+ \(.{0,200}T3 Code stopped watching|The dev server failed to start with the following error|"
@@ -452,13 +457,15 @@ def scan(root, prices, since=None):
                 s["models"][model] += 1
                 for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
                     s["tokens"][k] += usage.get(k, 0) or 0
+                p = price_for(prices, model) if model != "<synthetic>" else None
+                cost = message_cost(p, usage) if p else 0.0
+                s["events"].append((ts, "usage", {"model": model, "sub": is_sub, "cost": cost, "priced": p is not None or model == "<synthetic>",
+                                                  "tokens": {k: usage.get(k, 0) or 0 for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}}))
                 if model == "<synthetic>":
                     continue
-                p = price_for(prices, model)
                 if p is None:
                     s["unpriced_models"].add(model)
                     continue
-                cost = message_cost(p, usage)
                 s["cost_usd"] += cost
                 if is_sub:
                     s["subagent_cost_usd"] += cost
@@ -466,6 +473,110 @@ def scan(root, prices, since=None):
         s["events"].sort(key=lambda e: e[0])
         s["events"] = drop_resends(s["events"])
     return [s for s in sessions.values() if s["events"] or s["requests"]]
+
+
+def sub_session(s, events, suffix):
+    """Un episodio dentro de una sesión: mismos metadatos, agregados recalculados con sus eventos."""
+    e = dict(s, session_id=s["session_id"] + suffix, events=events, requests=0, tokens=Counter(), cost_usd=0.0,
+             subagent_cost_usd=0.0, models=Counter(), unpriced_models=set())
+    e["parent_session"] = s["session_id"]
+    for _, ev, d in events:
+        if ev != "usage":
+            continue
+        e["requests"] += 1
+        e["models"][d["model"]] += 1
+        e["tokens"].update(d["tokens"])
+        if not d["priced"]:
+            e["unpriced_models"].add(d["model"])
+        e["cost_usd"] += d["cost"]
+        if d["sub"]:
+            e["subagent_cost_usd"] += d["cost"]
+    return e
+
+
+def split_episodes(s, decider):
+    """Corta la sesión en cada mensaje humano que el decisor marca como tarea nueva."""
+    cuts = []
+    task_text = None
+    task_msgs = []
+    last_agent_text = ""
+    for i, (ts, ev, d) in enumerate(s["events"]):
+        if ev == "agent_text" and d["text"].strip():
+            last_agent_text = d["text"]
+        if ev != "human" or d["kind"] not in ("mensaje", "handoff"):
+            continue
+        if task_text is None:
+            task_text = d["text"]
+            continue
+        if classify(d["text"], last_agent_text) != "seguí" and decider(task_text, task_msgs, last_agent_text, d["text"]):
+            cuts.append(i)
+            task_text = d["text"]
+            task_msgs = []
+        else:
+            task_msgs.append(d["text"])
+    if not cuts:
+        return [s]
+    bounds = [0] + cuts + [len(s["events"])]
+    return [sub_session(s, s["events"][a:b], "#%d" % (n + 1)) for n, (a, b) in enumerate(zip(bounds, bounds[1:]))]
+
+
+class SnapDecider:
+    """Decide con SubQ Snap (Decisions API, System 1) si un mensaje abre una tarea nueva. Cachea en ~/.aiwq."""
+
+    URL = "https://api.subq.ai/v1/systemone"
+    MODEL = "subq-snap-1.3"
+    THRESHOLD = 0.5
+    QUESTION = {"nueva_tarea": {
+        "type": "noul",
+        "instructions": "El usuario está trabajando con un agente de código. ¿El mensaje nuevo del usuario inicia una tarea nueva, distinta de la tarea actual?",
+        "criteria": {
+            "true": "Pide un entregable u objetivo nuevo (otra feature, otro bug, otra investigación, otro artefacto), aunque sea en el mismo proyecto.",
+            "false": "Sigue la tarea actual: corrige, detalla, responde, aprueba, saluda, pide una explicación o hace una pregunta sobre lo que se está haciendo, o pide commitear, mergear, desplegar o probar lo mismo.",
+        }}}
+
+    def __init__(self):
+        self.key = os.environ.get("SUBQ_API_KEY")
+        if not self.key:
+            sys.exit("--split snap necesita SUBQ_API_KEY en el entorno")
+        self.path = os.path.join(AIWQ_HOME, "decisions.json")
+        self.cache = {}
+        if os.path.exists(self.path):
+            with open(self.path) as f:
+                self.cache = json.load(f)
+        self.calls = 0
+
+    def __call__(self, task_text, task_msgs, last_agent_text, text):
+        redact = lambda x: SECRET_RE.sub("<redactado>", x)
+        state = {"tarea_actual": redact(task_text)[:1500],
+                 "mensajes_previos_del_usuario_en_esta_tarea": [redact(m)[:300] for m in task_msgs[-5:]],
+                 "ultimo_mensaje_del_agente": redact(last_agent_text)[-600:],
+                 "mensaje_nuevo_del_usuario": redact(text)[:1500]}
+        body = json.dumps({"model": self.MODEL, "state": state, "questions": self.QUESTION}, ensure_ascii=False, sort_keys=True)
+        key = hashlib.sha256(body.encode()).hexdigest()
+        if key not in self.cache:
+            self.cache[key] = self.ask(body.encode())
+            self.calls += 1
+        return self.cache[key] >= self.THRESHOLD
+
+    def ask(self, body):
+        for attempt in range(6):
+            req = urllib.request.Request(self.URL, data=body, headers={"Authorization": "Bearer " + self.key, "Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return json.load(r)["answers"]["nueva_tarea"]["noul"]
+            except urllib.error.HTTPError as e:
+                if e.code not in (429, 500, 502, 503, 529):
+                    sys.exit("SubQ respondió %d: %s" % (e.code, e.read().decode()[:200]))
+            except (OSError, ValueError):
+                pass
+            time.sleep(2 ** attempt)
+        sys.exit("SubQ no respondió después de varios intentos")
+
+    def save(self):
+        if self.calls:
+            os.makedirs(AIWQ_HOME, exist_ok=True)
+            with open(self.path, "w") as f:
+                json.dump(self.cache, f)
 
 
 def classify(text, last_agent_text):
@@ -614,6 +725,7 @@ def finish(s, prs=None):
     n_turns = len(human) + by_type["respuesta"]
     return {
         "session_id": s["session_id"],
+        "parent_session": s.get("parent_session", s["session_id"]),
         "project": os.path.basename(cwd.rstrip("/")) or "?",
         "cwd": cwd,
         "branch": s["branch"].most_common(1)[0][0] if s["branch"] else "",
@@ -747,8 +859,16 @@ def fmt_minutes(d):
 def load_rows(args):
     prices, prices_source = load_prices()
     sessions = scan(args.root, prices, parse_since(args.since))
+    if args.project:
+        sessions = [s for s in sessions if args.project.lower() in (s["cwd"].most_common(1)[0][0] if s["cwd"] else "").lower()]
+    if args.split == "snap":
+        decider = SnapDecider()
+        with ThreadPoolExecutor(6) as pool:
+            parts = list(pool.map(lambda s: split_episodes(s, decider), sessions))
+        decider.save()
+        sessions = [e for p in parts for e in p]
     prs = PullRequests(not args.no_gh)
-    rows = [finish(s, prs) for s in sessions if not args.project or args.project.lower() in (s["cwd"].most_common(1)[0][0] if s["cwd"] else "").lower()]
+    rows = [finish(s, prs) for s in sessions]
     prs.save()
     rows.sort(key=lambda r: r["start"])
     return rows, prices_source, prs.enabled
@@ -773,7 +893,8 @@ def report(args):
     re_ = s["resource_efficiency"]
     au = s["autonomy"]
     tt = s["time_to_production"]
-    print("aiwq %s  ·  %d episodios  ·  precios: %s\n" % (VERSION, s["episodes"], prices_source))
+    sessions_n = len({r["parent_session"] for r in rows})
+    print("aiwq %s  ·  %d episodios en %d sesiones (corte: %s)  ·  precios: %s\n" % (VERSION, s["episodes"], sessions_n, args.split, prices_source))
     print("RESOURCE EFFICIENCY")
     print("  Costo total USD %.2f  ·  por episodio: %s" % (re_["cost_usd"], fmt_dist(re_["cost_per_episode"], "")))
     print("  Cache hit %.1f%%  ·  costo en subagentes %.1f%%\n" % (re_["cache_hit_rate"] * 100, re_["subagent_cost_share"] * 100))
@@ -807,7 +928,7 @@ def report(args):
     print()
     top = sorted(rows, key=lambda r: -r["cost_usd"])[: args.top]
     print("EPISODIOS MÁS CAROS  (detalle: aiwq show <sesión>)")
-    print(table([(r["session_id"][:8], r["project"][:24], r["start"][:16], r["main_model"], "%.2f" % r["cost_usd"],
+    print(table([(r["session_id"][:8] + r["session_id"][36:], r["project"][:24], r["start"][:16], r["main_model"], "%.2f" % r["cost_usd"],
                   r["interventions_without_ack"], r["longest_autonomous_streak"],
                   "%s" % (r["ttp_merge_minutes"] if r["ttp_merge_minutes"] is not None else "-")) for r in top],
                 ("sesión", "proyecto", "inicio (UTC)", "modelo", "USD", "interv.", "racha", "→merge min")))
@@ -846,6 +967,8 @@ def main(argv=None):
     rp.add_argument("--since", help="30d o AAAA-MM-DD")
     rp.add_argument("--project", help="filtra por texto en el cwd")
     rp.add_argument("--top", type=int, default=10)
+    rp.add_argument("--split", choices=["session", "snap"], default="session",
+                    help="episodio = sesión (por defecto) o sesión cortada por tarea nueva con SubQ Snap (envía mensajes a SubQ)")
     fmt = rp.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true")
     fmt.add_argument("--csv", action="store_true")
