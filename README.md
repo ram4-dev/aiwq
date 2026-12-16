@@ -6,6 +6,7 @@ AI Workflow Quality: métricas por episodio sobre el historial real de Claude Co
 curl -sL https://raw.githubusercontent.com/ram4-dev/aiwq/main/aiwq.py | python3 - report
 # o con el repo clonado
 python3 aiwq.py report --since 30d --project r4code
+python3 aiwq.py report --html reporte.html   # reporte autocontenido para compartir
 python3 aiwq.py report --json > episodios.json
 python3 aiwq.py show <sesión>      # intervenciones de una sesión, para revisar a mano
 SUBQ_API_KEY=... python3 aiwq.py report --split snap   # episodios por tarea, no por sesión
@@ -21,6 +22,8 @@ Los datos no salen de tu máquina. El reporte no incluye el texto de los prompts
 | Autonomy | ✅ fase 2 | JSONL |
 | Time to Production | ✅ fase 2 (hasta el merge) | JSONL + `gh` |
 | Code Quality (delta del episodio) | ✅ fase 3 (`--quality`) | Git + `gh` |
+
+Las sesiones headless (`claude -p`, entrypoint `sdk-cli`) suman al costo pero no cuentan como episodios conducidos por una persona: quedan fuera de Autonomy, Time to Production y la tabla del reporte.
 
 Un **episodio** es, por defecto, una sesión de Claude Code (`sessionId`). El costo de los subagentes (`<sesión>/subagents/`) se suma a la sesión que los lanzó.
 

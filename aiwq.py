@@ -10,6 +10,7 @@ import argparse
 import csv
 import glob
 import hashlib
+import html
 import json
 import os
 import re
@@ -24,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 LITELLM_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 AIWQ_HOME = os.path.expanduser(os.environ.get("AIWQ_HOME", "~/.aiwq"))
 PRICES_CACHE = os.path.join(AIWQ_HOME, "prices.json")
@@ -311,6 +312,7 @@ def new_session(session_id):
         "cwd": Counter(),
         "branch": Counter(),
         "permission_mode": Counter(),
+        "entrypoint": Counter(),
         "requests": 0,
         "tokens": Counter(),
         "cost_usd": 0.0,
@@ -442,7 +444,12 @@ class Repos:
         path = os.path.join(self.root, slug + ".git")
         if not os.path.isdir(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            ok = subprocess.run(["gh", "repo", "clone", slug, path, "--", "--mirror", "--quiet"], capture_output=True, timeout=600).returncode == 0
+            cmd = (["gh", "repo", "clone", slug, path, "--", "--mirror", "--quiet"] if shutil.which("gh")
+                   else ["git", "clone", "--mirror", "--quiet", "https://github.com/%s.git" % slug, path])
+            try:
+                ok = subprocess.run(cmd, capture_output=True, timeout=600, env=dict(os.environ, GIT_TERMINAL_PROMPT="0")).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
         else:
             self.git(path, "fetch", "--quiet", "--prune", "origin")
             ok = True
@@ -693,6 +700,8 @@ def scan(root, prices, since=None):
                     s["cwd"][rec["cwd"]] += 1
                 if rec.get("gitBranch"):
                     s["branch"][rec["gitBranch"]] += 1
+                if rec.get("entrypoint") and not in_subagent_file:
+                    s["entrypoint"][rec["entrypoint"]] += 1
                 if kind == "user":
                     if rec.get("permissionMode") and not in_subagent_file:
                         s["permission_mode"][rec["permissionMode"]] += 1
@@ -990,6 +999,7 @@ def finish(s, prs=None, repos=None):
     by_type = Counter(iv["type"] for iv in ivs)
     by_phase = Counter(iv["phase"] for iv in ivs)
     n_turns = len(human) + by_type["respuesta"]
+    entrypoint = s["entrypoint"].most_common(1)[0][0] if s["entrypoint"] else ""
     quality = episode_quality(repos, events, cwd, [(u, prs.get(u, commits=True) if prs else None) for u in pr_urls]) if repos else None
     return {
         "session_id": s["session_id"],
@@ -999,7 +1009,9 @@ def finish(s, prs=None, repos=None):
         "branch": s["branch"].most_common(1)[0][0] if s["branch"] else "",
         "start": start.isoformat(),
         "end": end.isoformat(),
-        "human_driven": bool(human),
+        "entrypoint": entrypoint,
+        "automated": entrypoint == "sdk-cli",
+        "human_driven": bool(human) and entrypoint != "sdk-cli",
         "requests": s["requests"],
         "cost_usd": round(s["cost_usd"], 4),
         "subagent_cost_share": round(s["subagent_cost_usd"] / s["cost_usd"], 3) if s["cost_usd"] else 0.0,
@@ -1074,6 +1086,8 @@ def summarize(rows):
             "cache_hit_rate": round(read / prompt_side, 3) if prompt_side else 0.0,
             "output_tokens": sum(r["output_tokens"] for r in rows),
             "subagent_cost_share": round(sum(r["cost_usd"] * r["subagent_cost_share"] for r in rows) / total, 3) if total else 0.0,
+            "automated_sessions": len({r["parent_session"] for r in rows if r["automated"]}),
+            "automated_cost_usd": round(sum(r["cost_usd"] for r in rows if r["automated"]), 2),
         },
         "autonomy": {
             "human_episodes": len(human),
@@ -1148,7 +1162,7 @@ def load_rows(args):
     if args.split == "snap":
         decider = SnapDecider()
         with ThreadPoolExecutor(6) as pool:
-            parts = list(pool.map(lambda s: split_episodes(s, decider), sessions))
+            parts = list(pool.map(lambda s: [s] if s["entrypoint"] and s["entrypoint"].most_common(1)[0][0] == "sdk-cli" else split_episodes(s, decider), sessions))
         decider.save()
         sessions = [e for p in parts for e in p]
     prs = PullRequests(not args.no_gh)
@@ -1159,10 +1173,231 @@ def load_rows(args):
     return rows, prices_source, prs.enabled
 
 
+HTML_CSS = """
+:root{color-scheme:light dark;--bg:light-dark(#fbfbfa,#141414);--fg:light-dark(#1d1d1b,#ececea);--muted:light-dark(#6b6b66,#a3a39d);
+--line:light-dark(#e4e4df,#2c2c2a);--accent:light-dark(#2f6fde,#7aa7ff);--accent2:light-dark(#d9822b,#f0a35e);--soft:light-dark(#f1f1ee,#1d1d1c)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}
+main{max-width:1040px;margin:0 auto;padding:40px 24px 64px}h1{font-size:28px;line-height:1.2;margin:0 0 8px;letter-spacing:-.01em}
+h2{font-size:20px;margin:48px 0 6px;padding-top:20px;border-top:1px solid var(--line)}h3{font-size:15px;margin:24px 0 8px}
+.meta,.intro,.note{color:var(--muted)}.meta{font-size:13px;margin-bottom:20px}.lede{font-size:17px;margin:0 0 24px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:8px 0 8px}
+.stat{padding:14px 12px}.stat b{display:block;font-size:24px;font-variant-numeric:tabular-nums;letter-spacing:-.01em}.stat span{font-size:12.5px;color:var(--muted)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:8px 40px}
+.bars{display:grid;grid-template-columns:minmax(0,max-content) minmax(60px,1fr) max-content;gap:6px 10px;align-items:center;font-size:13.5px}
+.bars .track{height:10px;background:var(--soft);border-radius:2px;overflow:hidden}.bars .fill{height:100%;background:var(--accent)}
+.bars .val{font-variant-numeric:tabular-nums;color:var(--muted);text-align:right}.bars .lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px;min-width:0}
+.range{display:grid;grid-template-columns:minmax(0,max-content) minmax(0,1fr);gap:10px 12px;align-items:center;font-size:13.5px}
+.range svg{width:100%;height:26px;overflow:visible}.range text{fill:var(--muted);font-size:11px}
+.hist svg{width:100%;height:120px}.hist text{fill:var(--muted);font-size:10.5px}
+.table{overflow-x:auto;border-top:1px solid var(--line)}table{border-collapse:collapse;width:100%;font-size:12.5px;font-variant-numeric:tabular-nums}
+th,td{padding:7px 6px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}th:nth-child(-n+3),td:nth-child(-n+3){text-align:left}
+th{font-weight:600;color:var(--muted);cursor:pointer;user-select:none;position:sticky;top:0;background:var(--bg)}th[aria-sort]::after{content:" ↕";opacity:.5}
+.filter{display:flex;gap:10px;align-items:center;margin:12px 0;font-size:13.5px}.filter input{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);min-width:220px}
+.note{font-size:13.5px}code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--soft);padding:1px 4px;border-radius:4px}
+footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted)}ul{padding-left:20px}li{margin:3px 0}
+@media (max-width:520px){main{padding:24px 16px}h1{font-size:23px}.stat b{font-size:20px}.stats{grid-template-columns:1fr 1fr}
+.cols{grid-template-columns:minmax(0,1fr)}.bars .lbl{max-width:42vw}.range{grid-template-columns:minmax(0,1fr)}.filter{flex-wrap:wrap}.filter input{min-width:0;width:100%}}
+"""
+
+HTML_JS = """
+document.querySelectorAll('table[data-sortable]').forEach(function(t){
+  var body=t.tBodies[0];
+  t.querySelectorAll('th').forEach(function(th,i){th.setAttribute('aria-sort','none');th.addEventListener('click',function(){
+    var dir=th.dataset.dir==='desc'?'asc':'desc';th.dataset.dir=dir;
+    var rows=Array.prototype.slice.call(body.rows);
+    rows.sort(function(a,b){var x=a.cells[i].dataset.v,y=b.cells[i].dataset.v;var nx=parseFloat(x),ny=parseFloat(y);
+      var c=(!isNaN(nx)&&!isNaN(ny))?nx-ny:String(x).localeCompare(String(y));return dir==='asc'?c:-c;});
+    rows.forEach(function(r){body.appendChild(r);});});});
+});
+var f=document.getElementById('filtro');if(f){f.addEventListener('input',function(){var q=f.value.toLowerCase();
+  document.querySelectorAll('#episodios tbody tr').forEach(function(r){r.hidden=q&&r.dataset.p.indexOf(q)<0;});});}
+"""
+
+
+def esc(v):
+    return html.escape("" if v is None else str(v))
+
+
+def fmt_num(v, nd=0, suffix=""):
+    if v is None:
+        return "–"
+    return ("{:,.%df}" % nd).format(v).replace(",", " ") + suffix
+
+
+def fmt_min(m):
+    if m is None:
+        return "–"
+    return "%d min" % round(m) if m < 120 else "%.1f h" % (m / 60)
+
+
+def bars_html(items, fmt=lambda v: fmt_num(v)):
+    if not items:
+        return '<p class="note">Sin datos.</p>'
+    top = max(v for _, v in items) or 1
+    out = ['<div class="bars">']
+    for label, v in items:
+        out.append('<span class="lbl" title="%s">%s</span><span class="track"><span class="fill" style="width:%.1f%%;display:block"></span></span><span class="val">%s</span>'
+                   % (esc(label), esc(label), 100 * max(v, 0) / top, esc(fmt(v))))
+    out.append("</div>")
+    return "".join(out)
+
+
+def range_html(items, fmt=fmt_min):
+    """Mediana, p75 y p90 de cada tramo en una escala común."""
+    items = [(l, d) for l, d in items if d["n"]]
+    if not items:
+        return '<p class="note">Sin datos.</p>'
+    top = max(d["p90"] for _, d in items) or 1
+    out = ['<div class="range">']
+    for label, d in items:
+        x = lambda v: 100 * v / top
+        out.append('<span>%s <span class="note">(n=%d)</span></span><svg viewBox="0 0 100 26" preserveAspectRatio="none" role="img" aria-label="%s: mediana %s, p75 %s, p90 %s">'
+                   '<line x1="0" x2="100" y1="10" y2="10" stroke="var(--line)" stroke-width="1" vector-effect="non-scaling-stroke"/>'
+                   '<rect x="%.2f" y="5" width="%.2f" height="10" fill="var(--accent)" opacity=".35"/>'
+                   '<line x1="%.2f" x2="%.2f" y1="10" y2="10" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke"/>'
+                   '<line x1="%.2f" x2="%.2f" y1="3" y2="17" stroke="var(--fg)" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>'
+                   % (esc(label), d["n"], esc(label), fmt(d["median"]), fmt(d["p75"]), fmt(d["p90"]),
+                      0, x(d["p75"]), x(d["p75"]), x(d["p90"]), x(d["median"]), x(d["median"])))
+        out.append('<span></span><span class="note" style="font-size:12px;margin-top:-8px">mediana %s · p75 %s · p90 %s</span>'
+                   % (fmt(d["median"]), fmt(d["p75"]), fmt(d["p90"])))
+    out.append("</div>")
+    return "".join(out)
+
+
+def hist_html(values, bins, label, labels=None):
+    """Histograma en SVG con bins [a, b) y el último abierto."""
+    counts = [0] * len(bins)
+    for v in values:
+        for i, (a, b) in enumerate(bins):
+            if v >= a and (b is None or v < b):
+                counts[i] += 1
+                break
+    top = max(counts) or 1
+    w = 100 / len(bins)
+    parts = ['<div class="hist"><svg viewBox="0 0 100 60" preserveAspectRatio="none" role="img" aria-label="%s">' % esc(label)]
+    for i, c in enumerate(counts):
+        h = 44 * c / top
+        parts.append('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="var(--accent)"><title>%d</title></rect>' % (i * w + w * .12, 46 - h, w * .76, h, c))
+    parts.append("</svg>")
+    parts.append('<div style="display:grid;grid-template-columns:repeat(%d,1fr);font-size:11px;color:var(--muted);text-align:center">' % len(bins))
+    names = labels or [("%s+" % a if b is None else ("%s" % a if b - a == 1 else "%s–%s" % (a, b - 1))) for a, b in bins]
+    for name, c in zip(names, counts):
+        parts.append("<span>%s<br><b style='color:var(--fg)'>%d</b></span>" % (esc(name), c))
+    parts.append("</div></div>")
+    return "".join(parts)
+
+
+def render_html(s, rows, meta):
+    re_, au, tt, cq = s["resource_efficiency"], s["autonomy"], s["time_to_production"], s["code_quality"]
+    human = [r for r in rows if r["human_driven"]]
+    period = (min(r["start"] for r in rows)[:10], max(r["end"] for r in rows)[:10]) if rows else ("–", "–")
+    by_project = defaultdict(float)
+    by_model = defaultdict(float)
+    for r in rows:
+        by_project[r["project"]] += r["cost_usd"]
+        by_model[r["main_model"]] += r["cost_usd"]
+    stats = [
+        ("USD %s" % fmt_num(re_["cost_usd"], 0), "costo a precio de lista"),
+        ("USD %s" % fmt_num(pct([r["cost_usd"] for r in rows if not r["automated"]], 50), 2), "mediana por episodio"),
+        ("%s%%" % fmt_num((au["zero_intervention_share"] or 0) * 100), "episodios sin intervenciones"),
+        (fmt_min(tt["merge_minutes"]["median"]), "prompt → merge (mediana)"),
+    ]
+    if meta["quality"]:
+        stats.append(("+%s" % fmt_num(cq["complexity_delta_per_100"]["median"], 1) if cq["episodes"] else "–", "Δ complejidad cada 100 LOC"))
+        stats.append(("%s%%" % fmt_num((cq["touched_tests_share"] or 0) * 100) if cq["episodes"] else "–", "episodios que tocan tests"))
+    lede = ("<strong>%d episodios</strong> conducidos por una persona y %d sesiones headless costaron <strong>USD %s</strong>; "
+            "el %s%% de los episodios terminó sin intervenciones humanas y la mediana del prompt al merge fue <strong>%s</strong>.") % (
+        au["human_episodes"], re_["automated_sessions"], fmt_num(re_["cost_usd"], 0), fmt_num((au["zero_intervention_share"] or 0) * 100), fmt_min(tt["merge_minutes"]["median"]))
+    out = ['<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
+           "<title>AI Workflow Quality · %s a %s</title><style>%s</style></head><body><main>" % (period[0], period[1], HTML_CSS),
+           "<header><h1>AI Workflow Quality: %s a %s</h1>" % (period[0], period[1]),
+           '<p class="meta">aiwq %s · generado %s · episodio = %s · precios: %s</p>' % (
+               esc(VERSION), esc(meta["generated"]), "tarea (SubQ Snap)" if meta["split"] == "snap" else "sesión", esc(meta["prices"])),
+           '<p class="lede">%s</p></header>' % lede,
+           '<section class="stats" aria-label="Resumen">%s</section>' % "".join('<div class="stat"><b>%s</b><span>%s</span></div>' % (esc(v), esc(l)) for v, l in stats)]
+
+    out.append('<section id="recursos"><h2>Resource efficiency</h2><p class="intro">Costo estimado a precio de lista a partir de los tokens de cada request, '
+               'con cache read y cache creation separados por TTL. Cache hit %s%%; los subagentes se llevan el %s%% del costo. '
+               'Incluye %d sesiones headless (<code>claude -p</code>) por USD %s, que no entran en Autonomy ni en la tabla de episodios.</p>' % (
+                   fmt_num(re_["cache_hit_rate"] * 100, 1), fmt_num(re_["subagent_cost_share"] * 100, 1), re_["automated_sessions"], fmt_num(re_["automated_cost_usd"], 0)))
+    out.append('<div class="cols"><div><h3>Por proyecto</h3>%s</div><div><h3>Por modelo principal</h3>%s</div></div>' % (
+        bars_html(sorted(by_project.items(), key=lambda kv: -kv[1])[:10], lambda v: "USD %s" % fmt_num(v, 0)),
+        bars_html(sorted(((k, v) for k, v in by_model.items() if v > 0), key=lambda kv: -kv[1])[:8], lambda v: "USD %s" % fmt_num(v, 0))))
+    out.append('<h3>Costo por episodio</h3>%s</section>' % hist_html(
+        [r["cost_usd"] for r in rows if not r["automated"]], [(0, 1), (1, 5), (5, 10), (10, 25), (25, 50), (50, None)], "Episodios por rango de costo en USD",
+        ["< 1", "1–5", "5–10", "10–25", "25–50", "50+"]))
+
+    out.append('<section id="autonomia"><h2>Autonomy</h2><p class="intro">Intervenciones humanas después del prompt inicial en %d episodios conducidos por una persona. '
+               'Mediana %s, p90 %s; racha autónoma más larga: mediana de %s tool calls. Menos intervenciones no es necesariamente mejor.</p>' % (
+                   au["human_episodes"], fmt_num(au["interventions"]["median"]), fmt_num(au["interventions"]["p90"]), fmt_num(au["longest_streak"]["median"])))
+    out.append('<div class="cols"><div><h3>Por tipo</h3>%s</div><div><h3>Por fase</h3>%s</div></div>' % (
+        bars_html(list(au["by_type"].items())), bars_html(list(au["by_phase"].items()))))
+    out.append('<h3>Intervenciones por episodio</h3>%s<p class="note">El tipo sale de una heurística (83%% de acuerdo con una revisión manual de 41 casos). '
+               'La fase depende de cuándo editó el agente, incluidas las escrituras con Bash.</p></section>' % hist_html(
+                   [r["interventions"] for r in human], [(0, 1), (1, 2), (2, 4), (4, 8), (8, 16), (16, None)], "Episodios por cantidad de intervenciones",
+                   ["0", "1", "2–3", "4–7", "8–15", "16+"]))
+
+    out.append('<section id="ttp"><h2>Time to production</h2><p class="intro">%d episodios hicieron commit, %d abrieron PR y %d llegaron al merge. '
+               'Termina en el merge porque no hay datos de deploy. El agente trabajó el %s%% del tiempo de reloj.</p>' % (
+                   tt["with_commit"], tt["with_pr"], tt["merged"], fmt_num((tt["agent_active_share"] or 0) * 100)))
+    out.append(range_html([("Prompt → primer commit o PR", tt["agent_minutes"]), ("Commit o PR → merge", tt["review_minutes"]),
+                           ("Prompt → merge", tt["merge_minutes"]), ("Latencia humana entre turnos", tt["human_latency_minutes"])]))
+    out.append('<p class="note">Barra: de 0 al p75; línea fina: hasta el p90; marca vertical: mediana.</p></section>')
+
+    if meta["quality"]:
+        out.append('<section id="calidad"><h2>Code quality</h2><p class="intro">Delta que introdujeron los commits de %d episodios con código analizable, '
+                   'sin bundles ni archivos minificados. Mediana de %s LOC cambiadas por episodio.</p>' % (cq["episodes"], fmt_num(cq["loc_changed"]["median"])))
+        cqs = [r["code_quality"] for r in rows if r.get("code_quality") and r["code_quality"].get("loc_changed")]
+        out.append('<div class="cols"><div><h3>Δ complejidad cognitiva cada 100 LOC</h3>%s</div><div><h3>Share de LOC de test</h3>%s</div></div>' % (
+            hist_html([c["complexity_delta_per_100"] for c in cqs if c["complexity_delta_per_100"] is not None],
+                      [(-10**6, 0), (0, 5), (5, 10), (10, 20), (20, 40), (40, None)], "Episodios por Δ de complejidad", ["< 0", "0–5", "5–10", "10–20", "20–40", "40+"]),
+            hist_html([round(c["test_loc_share"] * 100) for c in cqs], [(0, 1), (1, 20), (20, 40), (40, 60), (60, 80), (80, None)], "Episodios por % de LOC de test",
+                      ["0%", "1–20%", "20–40%", "40–60%", "60–80%", "80%+"])))
+        sec = cq["security_by_cwe"]
+        out.append('<h3>Seguridad</h3><p>%s</p><p class="note">Duplicación: mediana %s%% de las líneas agregadas copian código existente (solo copias textuales). '
+                   'Complejidad validada contra cognitive-complexity-ts (r = 0,96). Las reglas de seguridad marcan riesgos, no defectos confirmados.</p></section>' % (
+                       ", ".join("%s: %d" % (esc(k), v) for k, v in sec.items()) if sec else "Sin hallazgos en el código de producción agregado.",
+                       fmt_num((cq["duplicated_share"]["median"] or 0) * 100)))
+
+    cols = ["Episodio", "Proyecto", "Inicio (UTC)", "Modelo", "USD", "Interv.", "Racha", "→ merge", "LOC", "Δ comp./100", "Tests"]
+    out.append('<section id="episodios-sec"><h2>Episodios</h2><div class="filter"><label for="filtro">Filtrar por proyecto</label><input id="filtro" type="search" placeholder="twitch-predict"></div>'
+               '<div class="table"><table id="episodios" data-sortable><thead><tr>%s</tr></thead><tbody>' % "".join("<th>%s</th>" % c for c in cols))
+    for r in sorted((r for r in rows if not r["automated"]), key=lambda r: -r["cost_usd"]):
+        c = r.get("code_quality") or {}
+        cells = [(r["session_id"][:8] + r["session_id"][36:], r["session_id"]), (r["project"][:24], r["project"]), (r["start"][:16].replace("T", " "), r["start"]),
+                 (r["main_model"].replace("claude-", ""), r["main_model"]), (fmt_num(r["cost_usd"], 2), r["cost_usd"]),
+                 (r["interventions"] if r["human_driven"] else "–", r["interventions"]), (r["longest_autonomous_streak"], r["longest_autonomous_streak"]),
+                 (fmt_min(r["ttp_merge_minutes"]), r["ttp_merge_minutes"] if r["ttp_merge_minutes"] is not None else -1),
+                 (fmt_num(c.get("loc_changed")) if c.get("loc_changed") else "–", c.get("loc_changed") or 0),
+                 (fmt_num(c.get("complexity_delta_per_100"), 1) if c.get("complexity_delta_per_100") is not None else "–", c.get("complexity_delta_per_100") if c.get("complexity_delta_per_100") is not None else -9999),
+                 ("%s%%" % fmt_num(c["test_loc_share"] * 100) if c.get("loc_changed") else "–", c.get("test_loc_share", -1) if c.get("loc_changed") else -1)]
+        out.append('<tr data-p="%s">%s</tr>' % (esc(r["project"].lower()), "".join('<td data-v="%s">%s</td>' % (esc(v), esc(t)) for t, v in cells)))
+    out.append("</tbody></table></div></section>")
+
+    out.append('<section id="metodo"><h2>Cómo se mide</h2><ul>'
+               '<li><b>Episodio:</b> %s</li>'
+               '<li><b>Costo:</b> tokens de cada request deduplicados por <code>message.id</code> y <code>requestId</code>, con precios de LiteLLM; coincide con ccusage a menos de 1 centavo por sesión.</li>'
+               '<li><b>Intervenciones:</b> mensajes, interrupciones, respuestas, permisos manuales y comandos humanos; se excluyen los mensajes inyectados por el harness.</li>'
+               '<li><b>Time to production:</b> primer <code>git commit</code> del agente y PRs creados en el episodio, con la hora de merge según GitHub.</li>'
+               '<li><b>Code quality:</b> diff de cada commit contra su padre, leído del repo local o de un mirror.</li>'
+               '<li>Asociación no es causalidad: estas métricas describen resultados, no premian prácticas.</li></ul></section>' % (
+                   "una tarea; SubQ Snap decide en cada mensaje humano si empieza una tarea nueva (F1 0,75 contra etiquetas manuales)." if meta["split"] == "snap"
+                   else "una sesión de Claude Code; usá <code>--split snap</code> para cortar por tarea."))
+    out.append('<footer>Generado con aiwq desde el historial local de Claude Code. No incluye texto de prompts.</footer></main><script>%s</script></body></html>' % HTML_JS)
+    return "".join(out)
+
+
 def report(args):
     rows, prices_source, gh_enabled = load_rows(args)
     unpriced = sorted({m for r in rows for m in r["unpriced_models"]})
     s = summarize(rows)
+    if args.html:
+        meta = {"sessions": len({r["parent_session"] for r in rows}), "split": args.split, "quality": args.quality,
+                "prices": prices_source, "generated": datetime.now().strftime("%Y-%m-%d %H:%M")}
+        with open(args.html, "w", encoding="utf-8") as f:
+            f.write(render_html(s, rows, meta))
+        print("Reporte en %s" % os.path.abspath(args.html))
+        return
     if args.json:
         json.dump({"version": VERSION, "prices": prices_source, "unpriced_models": unpriced,
                    "summary": s, "episodes": rows}, sys.stdout, indent=2)
@@ -1182,7 +1417,8 @@ def report(args):
     print("aiwq %s  ·  %d episodios en %d sesiones (corte: %s)  ·  precios: %s\n" % (VERSION, s["episodes"], sessions_n, args.split, prices_source))
     print("RESOURCE EFFICIENCY")
     print("  Costo total USD %.2f  ·  por episodio: %s" % (re_["cost_usd"], fmt_dist(re_["cost_per_episode"], "")))
-    print("  Cache hit %.1f%%  ·  costo en subagentes %.1f%%\n" % (re_["cache_hit_rate"] * 100, re_["subagent_cost_share"] * 100))
+    print("  Cache hit %.1f%%  ·  costo en subagentes %.1f%%  ·  sesiones headless (claude -p): %d, USD %.2f\n" % (
+        re_["cache_hit_rate"] * 100, re_["subagent_cost_share"] * 100, re_["automated_sessions"], re_["automated_cost_usd"]))
     print("AUTONOMY  (%d episodios con prompt humano; clasificación heurística)" % au["human_episodes"])
     print("  Intervenciones por episodio: %s" % fmt_dist(au["interventions"]))
     print("  Sin contar 'ok, seguí':      %s" % fmt_dist(au["interventions_without_ack"]))
@@ -1267,6 +1503,7 @@ def main(argv=None):
     fmt = rp.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true")
     fmt.add_argument("--csv", action="store_true")
+    fmt.add_argument("--html", metavar="ARCHIVO", help="reporte HTML autocontenido para compartir (sin texto de prompts)")
     sp = sub.add_parser("show", parents=[common], help="intervenciones de una sesión (muestra texto de prompts)")
     sp.add_argument("session", help="id de sesión o prefijo")
     pp = sub.add_parser("prices", help="tabla de precios")
