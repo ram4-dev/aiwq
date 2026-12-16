@@ -70,6 +70,7 @@ Mide **lo que cambió cada episodio**, no la calidad del repo entero. Analiza ca
 - **Seguridad:** reglas por CWE sobre las líneas agregadas en producción (secretos, `eval`, inyección de comandos, XSS, SQL armado con strings, TLS desactivado), cada 100 LOC.
 - Lenguajes: TS/JS, Python, Go, Rust, Java, Kotlin, Swift, C/C++, Ruby, PHP, C#. Se saltean los archivos generados o minificados (`dist/`, `build/`, `chunks/`, `.min.`, lockfiles, líneas de más de 1000 caracteres).
 - Todavía no corre los tests ni calcula mutation score, y no evalúa arquitectura.
+- El resultado de cada commit se cachea por SHA en `~/.aiwq/quality.json`. En la prueba del 2026-12-16 con `AIWQ_HOME` vacío, la primera corrida completa (`--split snap --quality`) tardó 162 s, incluido el clonado de los mirrors (410 MB), y las siguientes unos 16 s.
 
 ## Antes de usarlo
 

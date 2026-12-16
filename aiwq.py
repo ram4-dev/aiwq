@@ -434,6 +434,19 @@ class Repos:
         self.root = os.path.join(AIWQ_HOME, "repos")
         self.mirrors = {}
         self.window_cache = {}
+        self.blob_windows = {}
+        self.cache_path = os.path.join(AIWQ_HOME, "quality.json")
+        self.cache = {}
+        if os.path.exists(self.cache_path):
+            with open(self.cache_path) as f:
+                self.cache = json.load(f)
+        self.dirty = False
+
+    def save(self):
+        if self.dirty:
+            os.makedirs(AIWQ_HOME, exist_ok=True)
+            with open(self.cache_path, "w") as f:
+                json.dump(self.cache, f)
 
     def git(self, repo, *args, **kw):
         return subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=kw.get("text", True), timeout=120)
@@ -480,13 +493,12 @@ class Repos:
         key = (repo, rev, tuple(sorted(exts)))
         if key in self.window_cache:
             return self.window_cache[key]
-        counts = Counter()
         tree = self.git(repo, "ls-tree", "-r", "--format=%(objectname) %(objectsize) %(path)", rev).stdout.splitlines()
         blobs = [l.split(" ", 2) for l in tree if l.count(" ") >= 2]
-        blobs = [(o, p) for o, size, p in blobs if ext_of(p) in exts and size.isdigit() and int(size) < 300_000 and "node_modules/" not in p][:4000]
-        if blobs:
-            proc = subprocess.run(["git", "-C", repo, "cat-file", "--batch"], input="\n".join(o for o, _ in blobs).encode(),
-                                  capture_output=True, timeout=300)
+        blobs = [o for o, size, p in blobs if ext_of(p) in exts and size.isdigit() and int(size) < 300_000 and "node_modules/" not in p][:4000]
+        missing = [o for o in blobs if o not in self.blob_windows]
+        if missing:
+            proc = subprocess.run(["git", "-C", repo, "cat-file", "--batch"], input="\n".join(missing).encode(), capture_output=True, timeout=300)
             data = proc.stdout
             pos = 0
             while pos < len(data):
@@ -496,13 +508,27 @@ class Repos:
                 body = data[nl + 1: nl + 1 + size].decode("utf-8", "replace")
                 pos = nl + 1 + size + 1
                 lines = [l for l in norm_lines(body) if l]
-                for i in range(len(lines) - 4):
-                    counts[hash(tuple(lines[i:i + 5]))] += 1
-        self.window_cache[key] = counts
+                self.blob_windows[header[0].decode()] = [hash(tuple(lines[i:i + 5])) for i in range(len(lines) - 4)]
+        counts = Counter()
+        for o in blobs:
+            counts.update(self.blob_windows.get(o, ()))
+        self.window_cache = {key: counts}
         return counts
 
 
 def commit_quality(repos, repo, sha):
+    """Métricas de un commit contra su padre; los commits son inmutables, así que se cachean por SHA."""
+    key = "v1:" + sha
+    if key in repos.cache:
+        cached = repos.cache[key]
+        return None if cached is None else (Counter(cached[0]), Counter(cached[1]))
+    result = _commit_quality(repos, repo, sha)
+    repos.cache[key] = None if result is None else [dict(result[0]), dict(result[1])]
+    repos.dirty = True
+    return result
+
+
+def _commit_quality(repos, repo, sha):
     parents = repos.git(repo, "rev-list", "--parents", "-n1", sha).stdout.split()
     if len(parents) != 2:
         return None
@@ -1082,7 +1108,7 @@ def summarize(rows):
         "episodes": len(rows),
         "resource_efficiency": {
             "cost_usd": round(total, 2),
-            "cost_per_episode": dist([r["cost_usd"] for r in rows]),
+            "cost_per_episode": dist([r["cost_usd"] for r in rows if not r["automated"]]),
             "cache_hit_rate": round(read / prompt_side, 3) if prompt_side else 0.0,
             "output_tokens": sum(r["output_tokens"] for r in rows),
             "subagent_cost_share": round(sum(r["cost_usd"] * r["subagent_cost_share"] for r in rows) / total, 3) if total else 0.0,
@@ -1169,6 +1195,8 @@ def load_rows(args):
     repos = Repos() if args.quality else None
     rows = [finish(s, prs, repos) for s in sessions]
     prs.save()
+    if repos:
+        repos.save()
     rows.sort(key=lambda r: r["start"])
     return rows, prices_source, prs.enabled
 
@@ -1298,7 +1326,7 @@ def render_html(s, rows, meta):
         by_model[r["main_model"]] += r["cost_usd"]
     stats = [
         ("USD %s" % fmt_num(re_["cost_usd"], 0), "costo a precio de lista"),
-        ("USD %s" % fmt_num(pct([r["cost_usd"] for r in rows if not r["automated"]], 50), 2), "mediana por episodio"),
+        ("USD %s" % fmt_num(re_["cost_per_episode"]["median"], 2), "mediana por episodio"),
         ("%s%%" % fmt_num((au["zero_intervention_share"] or 0) * 100), "episodios sin intervenciones"),
         (fmt_min(tt["merge_minutes"]["median"]), "prompt → merge (mediana)"),
     ]
@@ -1338,8 +1366,9 @@ def render_html(s, rows, meta):
                    ["0", "1", "2–3", "4–7", "8–15", "16+"]))
 
     out.append('<section id="ttp"><h2>Time to production</h2><p class="intro">%d episodios hicieron commit, %d abrieron PR y %d llegaron al merge. '
-               'Termina en el merge porque no hay datos de deploy. El agente trabajó el %s%% del tiempo de reloj.</p>' % (
-                   tt["with_commit"], tt["with_pr"], tt["merged"], fmt_num((tt["agent_active_share"] or 0) * 100)))
+               'Termina en el merge porque no hay datos de deploy. El agente trabajó el %s%% del tiempo de reloj.%s</p>' % (
+                   tt["with_commit"], tt["with_pr"], tt["merged"], fmt_num((tt["agent_active_share"] or 0) * 100),
+                   "" if meta["gh"] else " <b>Sin <code>gh</code> no se pudieron consultar los merges.</b>"))
     out.append(range_html([("Prompt → primer commit o PR", tt["agent_minutes"]), ("Commit o PR → merge", tt["review_minutes"]),
                            ("Prompt → merge", tt["merge_minutes"]), ("Latencia humana entre turnos", tt["human_latency_minutes"])]))
     out.append('<p class="note">Barra: de 0 al p75; línea fina: hasta el p90; marca vertical: mediana.</p></section>')
@@ -1392,7 +1421,7 @@ def report(args):
     unpriced = sorted({m for r in rows for m in r["unpriced_models"]})
     s = summarize(rows)
     if args.html:
-        meta = {"sessions": len({r["parent_session"] for r in rows}), "split": args.split, "quality": args.quality,
+        meta = {"sessions": len({r["parent_session"] for r in rows}), "split": args.split, "quality": args.quality, "gh": gh_enabled,
                 "prices": prices_source, "generated": datetime.now().strftime("%Y-%m-%d %H:%M")}
         with open(args.html, "w", encoding="utf-8") as f:
             f.write(render_html(s, rows, meta))
